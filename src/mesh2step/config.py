@@ -257,6 +257,15 @@ class ConversionConfig:
     # the radius + centroid-radius + RMS guards keep false positives out.
     min_cylinder_coverage: float = 0.33
 
+    # Bosses (outward cylinders) are fused/built as FULL 360-degree cylinders, so
+    # a partial outward arc is far more dangerous than a partial hole: a domed hex
+    # cap's shoulder fit a sideways R4.5 "boss" at 0.33-0.42 coverage, which then
+    # stuck a whole cylinder out of the part (Deckelhalter: +3.2 mm deviation, bbox
+    # growth) and, as an orphan face, broke shelling of the other 8k faces.
+    # Genuine partial outward arcs (rounded ends, edge rounds) are handled by the
+    # swept-wall / fillet detectors, which build only the arc.
+    min_boss_coverage: float = 0.6
+
     # Reject fitted radii larger than this (mm). None -> the mesh's largest
     # bounding-box dimension. A full cylinder of radius r spans 2r across, so
     # 2r <= (a part dimension) <= largest dimension; using the largest dimension
@@ -1112,6 +1121,8 @@ class ConversionConfig:
     # facet error, only for making the surface WORSE than the mesh it replaced.
     local_deviation_max_abs: float = 0.6
     local_deviation_max_rel: float = 1.5
+    # ...but never more than this fraction of the feature's own radius (spheres).
+    local_deviation_max_feature_frac: float = 0.3
     # Number of sample points drawn on the candidate op surface for the check
     # (kept small — this runs per successful op; the KD-tree query dominates).
     local_deviation_samples: int = 200

@@ -272,13 +272,34 @@ def load_and_prepare(
     if config.repair_mesh:
         for op in ("removeDuplicatedPoints", "removeDuplicatedFacets",
                    "harmonizeNormals", "removeNonManifolds", "fixIndices",
-                   "fixSelfIntersections", "removeFoldsOnSurface", "fixCaps"):
+                   "fixSelfIntersections", "removeFoldsOnSurface"):
             fn = getattr(m, op, None)
             if fn is None:
                 continue
             try:
                 fn()
                 report["actions"].append(op)
+            except Exception:  # noqa: BLE001 - repairs are best-effort
+                pass
+        # fixCaps removes cap (near-180-degree) triangles by FLIPPING EDGES. On a
+        # flat region that is harmless, but on a curved wall tessellated with long
+        # slivers each flip moves the surface: Deckelhalter's bulged side wall sank
+        # 4.6 mm, and corpus parts lost 1-10% of their volume (USB-holder 4%,
+        # 3x1 Tweezer Mount 10%). Run it on a copy and keep the result only when
+        # it leaves the geometry essentially unchanged.
+        if hasattr(m, "fixCaps"):
+            try:
+                trial = m.copy()
+                trial.fixCaps()
+                v0, v1 = float(m.Volume), float(trial.Volume)
+                area = float(m.Area) or 1.0
+                dv = abs(v1 - v0)
+                if dv <= max(1e-5 * abs(v0), 1e-4 * area):
+                    m = trial
+                    report["actions"].append("fixCaps")
+                else:
+                    report["actions"].append(
+                        f"fixCaps:REJECTED (changed volume by {dv:.1f} mm^3)")
             except Exception:  # noqa: BLE001 - repairs are best-effort
                 pass
         # fixDegenerations LIVELOCKS (uninterruptible C++ loop — signals never

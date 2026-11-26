@@ -378,7 +378,8 @@ def _apply_sphere_ball_ops(solid, spheres, Part, progress, *, bbox_guard,
                     edge = None
             reg_r = float(sph.radius) * 1.2 + (edge or 0.0)
             if not _local_deviation_ok(solid, candidate, mesh_tree, sph.center,
-                                       reg_r, Part, config, edge=edge):
+                                       reg_r, Part, config, edge=edge,
+                                       feature_radius=float(sph.radius)):
                 progress(f"  sphere reverted: local deviation worsened near "
                          f"cap @ R={sph.radius:.1f} (artifact guard)")
                 continue
@@ -1066,7 +1067,14 @@ def _boolean_clean_freeform(solid, sheet, surf, Part, config=None):
     diag = math.sqrt(bb.XLength ** 2 + bb.YLength ** 2 + bb.ZLength ** 2) or 1.0
     axis = np.asarray(sheet.axis, float)
     axis = axis / (np.linalg.norm(axis) or 1.0)
-    tool = face.extrude(FreeCAD.Vector(*(axis * diag)))
+    # Extrude only as deep as the faceted overshoot can be (the sheet's own sag
+    # along the axis + a few deviation tolerances), never the part diagonal: a
+    # full-diagonal half-space travels across open air and hollows out whatever
+    # sits in the sheet's shadow (Deckelhalter: three posts 65 mm away lost 87%
+    # of their cross-section to sheets on the opposite posts' end faces).
+    tol_abs = float(getattr(config, "freeform_dev_tol_abs", 0.25)) if config else 0.25
+    depth = min(diag, _sheet_sag(surf, axis) + max(2.0, 8.0 * tol_abs))
+    tool = face.extrude(FreeCAD.Vector(*(axis * depth)))
     if not getattr(tool, "Solids", []):
         raise ValueError("freeform tool is not a solid")
     # Reject a self-intersecting / collapsed extrude tool BEFORE the (expensive)
@@ -1079,19 +1087,41 @@ def _boolean_clean_freeform(solid, sheet, surf, Part, config=None):
     # Mirrors the identical guard in organic_region.boolean_clean_region.
     if not tool.isValid():
         raise ValueError("freeform tool self-intersects (invalid extrude)")
-    expected_vol = float(face.Area) * float(diag)
+    expected_vol = float(face.Area) * float(depth)
     if expected_vol > 0 and tool.Volume < 0.25 * expected_vol:
         raise ValueError("freeform tool collapsed (wrapping extrude)")
     result = _maybe_isolated_cut(solid, tool, Part, config)   # timeout-guarded (P0)
     solids = getattr(result, "Solids", [])
     if len(solids) != 1 or not solids[0].isValid():
         raise ValueError("freeform cut did not yield one valid solid")
+    # The cut only trims the faceted overshoot (sub-tolerance bulges) off the
+    # true surface; removing more than a thin skin under the sheet means the
+    # tool bit into real material.
+    removed = float(solid.Volume) - float(result.Volume)
+    skin = float(face.Area) * (2.0 * tol_abs + 0.5)
+    if removed > skin:
+        raise ValueError(f"freeform cut removed {removed:.0f} mm^3 "
+                         f"(> {skin:.0f} skin allowance)")
     # The cut must actually plant the analytic sheet as B-spline face(s).
     n_before = sum(1 for f in solid.Faces if "BSpline" in f.Surface.TypeId)
     n_after = sum(1 for f in result.Faces if "BSpline" in f.Surface.TypeId)
     if n_after <= n_before:
         raise ValueError("freeform cut planted no B-spline face")
     return result
+
+
+def _sheet_sag(surf, axis, n: int = 12) -> float:
+    """Extent of a B-spline sheet along ``axis`` (sampled on an n x n UV grid)."""
+    try:
+        u0, u1, v0, v1 = surf.bounds()
+        vals = []
+        for i in range(n):
+            for j in range(n):
+                p = surf.value(u0 + (u1 - u0) * i / (n - 1), v0 + (v1 - v0) * j / (n - 1))
+                vals.append(p.x * axis[0] + p.y * axis[1] + p.z * axis[2])
+        return float(max(vals) - min(vals))
+    except Exception:  # noqa: BLE001 - unknown sag: be generous but bounded
+        return 5.0
 
 
 def _refit_subsheet(vertices, faces, region, config, resolution):
@@ -1650,6 +1680,11 @@ def build_reconstructed_solid(
     swept_ops = 0
     swept_arcs_ok = 0
     swept_built = 0
+    # Solid snapshots after each truing stage: if the final solid re-reads
+    # invalid, fall back to the LATEST stage that still round-trips instead of
+    # discarding every op (Deckelhalter: 68 good swept-wall arcs were thrown away
+    # because a later stage broke the export).
+    truing_checkpoints: list = []
     if is_solid and swept_profiles:
         shape, swept_ops, swept_arcs_ok, swept_built = _apply_swept_lens_ops(
             shape, swept_profiles, Part, progress, config=config)
@@ -1661,6 +1696,8 @@ def build_reconstructed_solid(
             shape, _slivers = _defeature_sliver_chains(shape, config, Part, progress)
             solids = getattr(shape, "Solids", [])
             is_solid = bool(solids) and solids[0].isValid()
+            if is_solid:
+                truing_checkpoints.append(("swept", shape.copy()))
 
     # Sphere ball ops carry the same bbox-growth guard as the boolean tier (P0-2):
     # a mis-fit corner-blend ball that bulges past the silhouette (the tweezer's
@@ -1682,6 +1719,8 @@ def build_reconstructed_solid(
             progress(f"  spheres cleaned {sphere_ok}/{len(spheres)}")
             solids = getattr(shape, "Solids", [])
             is_solid = bool(solids) and solids[0].isValid()
+            if is_solid:
+                truing_checkpoints.append(("spheres", shape.copy()))
 
     # Freeform B-spline sheets (Candidate B): last, on a valid closed solid.
     freeform_ops = 0
@@ -1697,6 +1736,8 @@ def build_reconstructed_solid(
             progress(f"  freeform sheets built {freeform_ok}/{freeform_ops}")
             solids = getattr(shape, "Solids", [])
             is_solid = bool(solids) and solids[0].isValid()
+            if is_solid and config.organic_region_patches:
+                truing_checkpoints.append(("freeform", shape.copy()))
 
     # Region-level Candidate A (see the boolean tier): rebuild the residual organic
     # region(s) the analytic + freeform passes left faceted as smooth B-spline
@@ -1732,8 +1773,27 @@ def build_reconstructed_solid(
             and config.revalidate_export):
         if not _reread_valid(shape, Part, progress):
             progress("  reconstructed solid re-reads INVALID after truing ops; "
-                     "reverting to pre-op sewn solid")
-            if _reread_valid(pre_ops_shape, Part, progress):
+                     "trying earlier stages")
+            fallback = None
+            for stage, snap in reversed(truing_checkpoints):
+                if _reread_valid(snap, Part, progress):
+                    fallback = (stage, snap)
+                    break
+            if fallback is not None:
+                stage, shape = fallback
+                progress(f"  kept truing ops up to the '{stage}' stage "
+                         f"(later stages broke the export)")
+                order = ("swept", "spheres", "freeform")
+                if order.index(stage) < 2:
+                    freeform_ops = freeform_ok = 0
+                if order.index(stage) < 1:
+                    sphere_ok = 0
+                organic_regions_built = 0
+                export_revalidated = True
+                solids = getattr(shape, "Solids", [])
+                is_solid = bool(solids) and solids[0].isValid()
+            elif _reread_valid(pre_ops_shape, Part, progress):
+                progress("  reverting to pre-op sewn solid")
                 shape = pre_ops_shape
                 swept_ops = swept_built = sphere_ok = 0
                 freeform_ops = freeform_ok = 0
@@ -2040,19 +2100,95 @@ def _shell_from_faces(occ_faces, Part, progress):
                  f"dropped {dropped} unusable; {len(flat)} faces")
     try:
         return Part.Shell(flat)
-    except Exception as exc:  # noqa: BLE001 - last-resort per-face isolation
-        progress(f"  shell build still hit {exc}; isolating face-by-face")
-        accepted = []
-        skipped = 0
-        for f in flat:
+    except Exception as exc:  # noqa: BLE001 - fall back to the main connected group
+        progress(f"  shell build still hit {exc}; keeping the largest connected group")
+    # ``Part.Shell`` rejects the whole list when the faces are not ONE connected
+    # group — a single orphan face (e.g. a full analytic cylinder that shares no
+    # edge with its neighbours) is enough. The old fallback grew the shell one
+    # face at a time in LIST order, rejecting any face whose neighbour had not
+    # been accepted yet: O(n^2) re-shelling (942 s on an 8k-face part) that kept
+    # an arbitrary 658/8279 faces. Instead group faces by shared edges once and
+    # keep the largest group; the stragglers are reported for gap-fill/sewing.
+    groups = _edge_connected_groups(flat)
+    main = max(groups, key=lambda g: sum(_face_area(flat[i]) for i in g))
+    members = [flat[i] for i in main]
+    try:
+        shell = Part.Shell(members)
+        progress(f"  shell built from {len(members)}/{len(flat)} faces "
+                 f"({len(flat) - len(members)} disconnected dropped, "
+                 f"{len(groups) - 1} other group(s))")
+        return shell
+    except Exception:  # noqa: BLE001 - only the MAIN group is worth keeping
+        pass
+    # The main group does not shell on its own (non-manifold / mis-oriented
+    # edges, or FP noise splitting edge keys): let OCC's sewing merge the whole
+    # set once and take its largest shell — never fall back to a small group.
+    progress("  main connected group does not shell; sewing the full face set")
+    sewn = Part.Compound(flat)
+    sewn.sewShape(1e-3)
+    shells = list(getattr(sewn, "Shells", []))
+    if not shells:
+        raise RuntimeError("could not build any shell from the face set")
+    best = max(shells, key=lambda s: s.Area)
+    progress(f"  shell built from {len(best.Faces)}/{len(flat)} faces (sewn)")
+    return best
+
+
+def _face_area(face) -> float:
+    try:
+        return float(face.Area)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _edge_key(edge, quantum: float = 1e-4):
+    """Geometric identity of an edge, independent of which face built it.
+
+    Faces built separately share no TopoDS edges, so match edges by their
+    rounded end points (order-independent) plus rounded length — the length
+    term separates a closed circle from a point and two arcs sharing ends.
+    """
+    def q(p):
+        return (round(p.x / quantum), round(p.y / quantum), round(p.z / quantum))
+    verts = edge.Vertexes
+    if not verts:
+        return None
+    ends = tuple(sorted((q(verts[0].Point), q(verts[-1].Point))))
+    return ends + (round(float(edge.Length) / (quantum * 10)),)
+
+
+def _edge_connected_groups(faces) -> list[list[int]]:
+    """Indices of ``faces`` grouped into edge-connected components (union-find)."""
+    parent = list(range(len(faces)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    owner: dict = {}
+    for i, f in enumerate(faces):
+        try:
+            edges = f.Edges
+        except Exception:  # noqa: BLE001
+            continue
+        for e in edges:
             try:
-                Part.Shell(accepted + [f])
-                accepted.append(f)
+                k = _edge_key(e)
             except Exception:  # noqa: BLE001
-                skipped += 1
-        progress(f"  shell built from {len(accepted)}/{len(flat)} faces "
-                 f"({skipped} incompatible dropped)")
-        return Part.Shell(accepted)
+                continue
+            if k is None:
+                continue
+            j = owner.setdefault(k, i)
+            if j != i:
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[ri] = rj
+    groups: dict[int, list[int]] = {}
+    for i in range(len(faces)):
+        groups.setdefault(find(i), []).append(i)
+    return list(groups.values())
 
 
 def _faces_to_solid(occ_faces, Part, tolerance: float = 1e-3, on_progress=None):
@@ -2215,7 +2351,11 @@ def _boolean_clean_cylinder(solid, cyl: Cylinder, Part, radius: float | None = N
         # (flanged_pipe's flange fills its own bore, which the bore's later cut
         # re-opens), so the added-volume guard used for cones would reject it.
         # Cylinder detection has tight guards (coverage/centroid/rms), so
-        # mis-detected bosses are rare here — unlike cone fits.
+        # mis-detected bosses are rare here — unlike cone fits. A low-coverage
+        # boss is the exception (a partial arc fused as a FULL cylinder sticks out
+        # of the part), so refuse it even if a caller bypassed the fitting gate.
+        if float(getattr(cyl, "coverage", 1.0)) < 0.6:
+            raise ValueError("partial boss: refusing full-cylinder fuse")
         fill = _boolean_cut_tool_cylinder(center, axis, R + eps, zmin, zmax, Part)
         return solid.fuse(fill)
     pad = _cut_pad(zmax - zmin)
@@ -2924,7 +3064,8 @@ def _local_max_deviation(shape, tree, center, radius, Part, *, n: int) -> float 
 
 
 def _local_deviation_ok(prev_solid, candidate, tree, center, radius, Part,
-                        config, *, edge: float | None = None) -> bool:
+                        config, *, edge: float | None = None,
+                        feature_radius: float | None = None) -> bool:
     """True if ``candidate``'s surface near (center, radius) does not deviate from
     the input mesh materially MORE than ``prev_solid``'s did there.
 
@@ -2948,6 +3089,15 @@ def _local_deviation_ok(prev_solid, candidate, tree, center, radius, Part,
     tol = max(config.local_deviation_max_abs,
               config.local_deviation_max_rel * e)
     dev_before = _local_max_deviation(prev_solid, tree, center, radius, Part, n=n)
+    if feature_radius:
+        # The absolute floor (0.6 mm) is bigger than a small feature itself: a
+        # 0.9 mm gouge in an R1.04 dish passed. Scale the allowance with the
+        # feature; being too strict only leaves the cap faceted.
+        cap = max(0.15, float(getattr(config, "local_deviation_max_feature_frac", 0.3))
+                  * float(feature_radius))
+        tol = min(tol, cap)
+        if dev_before is not None:
+            dev_before = min(dev_before, cap)
     ceiling = tol if dev_before is None else max(tol, dev_before)
     return dev_after <= ceiling
 

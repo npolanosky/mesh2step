@@ -616,6 +616,8 @@ def _fit_circle_for_facets(
     # (boss, material inside) or toward it (hole, material outside)?
     radial_unit = radial_vec / (np.linalg.norm(radial_vec, axis=1, keepdims=True) + 1e-12)
     outward = bool(np.mean(np.sum(normals[facet_ids] * radial_unit, axis=1)) > 0)
+    if outward and coverage < getattr(config, "min_boss_coverage", 0.0):
+        return None  # partial outward arc: never a full boss (see config)
 
     axial = (pts - axis_point) @ axis
     return Cylinder(

@@ -41,13 +41,44 @@ def decimate(
     target_faces = int(params["target_faces"])
     stats = {"before_facets": int(len(faces)), "target": target_faces}
 
+    v_in = np.asarray(verts, dtype=np.float64)
+    f_in = np.asarray(faces, dtype=np.int32)
+    diag = float(np.linalg.norm(v_in.max(axis=0) - v_in.min(axis=0))) if len(v_in) else 0.0
+    # Quadric collapse takes a face COUNT, not an error bound: on a gently
+    # curved wall (curvature below the planar quadric's notice) it can flatten
+    # the surface by millimetres (Deckelhalter: 4.6 mm on a bulged side wall),
+    # and everything downstream faithfully reproduces the decimated mesh.
+    # Measure the two-sided Hausdorff distance and re-run with a higher face
+    # budget until it is within tolerance.
+    max_dev = float(params.get("max_deviation") or max(0.3, 0.002 * diag))
+    target = target_faces
+    attempts = []
+    while True:
+        ms = _decimate_once(ml, v_in, f_in, target, params)
+        dev = _hausdorff(ms)
+        attempts.append({"target": int(target), "max_dev": dev})
+        if dev is None or dev <= max_dev or target * 2 >= len(f_in) or len(attempts) >= 4:
+            break
+        target *= 2
+    stats["max_deviation_tol"] = max_dev
+    stats["attempts"] = attempts
+    if dev is not None and dev > max_dev and target * 2 >= len(f_in):
+        # Even ~half the input's faces is not faithful: keep the original mesh.
+        stats["after_facets"] = int(len(faces))
+        stats["kept_original"] = True
+        return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64), stats
+    m = ms.current_mesh()
+    out_v = np.asarray(m.vertex_matrix(), dtype=np.float64)
+    out_f = np.asarray(m.face_matrix(), dtype=np.int64)
+    stats["after_facets"] = int(len(out_f))
+    return out_v, out_f, stats
+
+
+def _decimate_once(ml, v_in, f_in, target_faces, params):
+    """One cleanup + planar-quadric collapse pass. Returns a MeshSet whose mesh 0
+    is the original and whose current mesh (1) is the decimated copy."""
     ms = ml.MeshSet()
-    ms.add_mesh(
-        ml.Mesh(
-            vertex_matrix=np.asarray(verts, dtype=np.float64),
-            face_matrix=np.asarray(faces, dtype=np.int32),
-        )
-    )
+    ms.add_mesh(ml.Mesh(vertex_matrix=v_in, face_matrix=f_in))
     # Cleanup that pymeshlab's file loader would do implicitly but add_mesh
     # skips — without it the decimated mesh can be left non-watertight, which
     # breaks the boolean base solid.
@@ -61,8 +92,11 @@ def decimate(
             ms.apply_filter(filt)
         except Exception:  # noqa: BLE001 - filter names vary by version
             pass
+    m0 = ms.current_mesh()  # mesh 1: an explicit copy that we decimate
+    ms.add_mesh(ml.Mesh(vertex_matrix=np.asarray(m0.vertex_matrix(), dtype=np.float64),
+                        face_matrix=np.asarray(m0.face_matrix(), dtype=np.int32)))
     ms.meshing_decimation_quadric_edge_collapse(
-        targetfacenum=target_faces,
+        targetfacenum=int(target_faces),
         qualitythr=float(params.get("qualitythr", 0.4)),
         preserveboundary=True,
         boundaryweight=float(params.get("boundaryweight", 2.0)),
@@ -80,11 +114,27 @@ def decimate(
             ms.apply_filter(filt)
         except Exception:  # noqa: BLE001
             pass
-    m = ms.current_mesh()
-    out_v = np.asarray(m.vertex_matrix(), dtype=np.float64)
-    out_f = np.asarray(m.face_matrix(), dtype=np.int64)
-    stats["after_facets"] = int(len(out_f))
-    return out_v, out_f, stats
+    return ms
+
+
+def _hausdorff(ms) -> float | None:
+    """Two-sided max distance between mesh 0 (original) and mesh 1 (decimated),
+    sampled at vertices + face samples. None if pymeshlab cannot compute it."""
+    worst = 0.0
+    try:
+        for a, b in ((0, 1), (1, 0)):
+            r = ms.get_hausdorff_distance(sampledmesh=a, targetmesh=b,
+                                          samplevert=True, sampleface=True,
+                                          samplenum=200000)
+            worst = max(worst, float(r["max"]))
+        ms.set_current_mesh(1)
+        return worst
+    except Exception:  # noqa: BLE001 - metric is best-effort
+        try:
+            ms.set_current_mesh(1)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:

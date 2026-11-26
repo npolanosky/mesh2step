@@ -53,6 +53,25 @@ def _write_features_sidecar(output_path: Path, stats: dict, progress) -> None:
         progress(f"Feature sidecar not written ({exc})")
 
 
+def _clean_covers_part(shape, vertices, faces, progress, min_frac: float = 0.95) -> bool:
+    """Is the open 'clean' reconstruction a usable deliverable — does it cover
+    (almost) the whole part surface? A shell that kept 13% of the faces is a
+    fragment, not an artifact-free alternative, and must not be shipped as one."""
+    import numpy as np
+
+    try:
+        tri = vertices[faces]
+        mesh_area = float(0.5 * np.linalg.norm(
+            np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum())
+        frac = float(shape.Area) / mesh_area if mesh_area > 0 else 0.0
+    except Exception:  # noqa: BLE001 - cannot tell: keep the old behaviour
+        return True
+    if frac < min_frac:
+        progress(f"  clean open version covers only {frac:.0%} of the surface; not emitted")
+        return False
+    return True
+
+
 def convert(
     input_path: str | Path,
     output_path: str | Path | None = None,
@@ -490,6 +509,15 @@ def convert(
                 stats.update(built2)
                 if built2.get("artifact_free", False):
                     progress("Boolean clean-up: watertight + artifact-free — adopted")
+                elif clean_shape is not None and not _clean_covers_part(
+                        clean_shape, vertices, faces, progress):
+                    clean_shape = None
+                    progress(f"Boolean clean-up: watertight (adopted); residual "
+                             f"artifacts at Ø~{built2.get('rogue_radii')}")
+                    stats.setdefault("warnings_extra", []).append(
+                        "Watertight, but some analytic features left residual "
+                        f"artifacts (extra cylinder faces near {built2.get('rogue_radii')} mm "
+                        "radius); no usable artifact-free open version could be built.")
                 elif clean_shape is not None:
                     # Watertight but with artifacts, and we have a clean open
                     # version too — emit both, named so it's obvious which is which.
@@ -498,14 +526,14 @@ def convert(
                              f"Ø~{built2.get('rogue_radii')}; will emit BOTH a "
                              f"_watertight and a _clean (open) file")
                     stats.setdefault("warnings_extra", []).append(
-                        "Watertight version has partial-radius artifacts on intersecting "
-                        f"holes (extra cylinder faces near {built2.get('rogue_radii')} mm "
-                        "radius); a separate artifact-free open version is also written.")
+                        "Watertight version has partial-radius artifacts (extra cylinder "
+                        f"faces near {built2.get('rogue_radii')} mm radius); a separate "
+                        "artifact-free open version is also written.")
                 else:
                     progress(f"Boolean clean-up: watertight (adopted); residual "
                              f"artifacts at Ø~{built2.get('rogue_radii')}")
                     stats.setdefault("warnings_extra", []).append(
-                        "Watertight, but some intersecting holes left partial-radius "
+                        "Watertight, but some analytic features left partial-radius "
                         f"artifacts near {built2.get('rogue_radii')} mm radius.")
             else:
                 stats.setdefault("warnings_extra", []).append(

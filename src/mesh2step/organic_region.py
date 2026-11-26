@@ -401,7 +401,12 @@ def boolean_clean_region(solid, surf, region, Part, config=None):
     diag = (bb.XLength ** 2 + bb.YLength ** 2 + bb.ZLength ** 2) ** 0.5 or 1.0
     axis = np.asarray(region.axis, dtype=float)
     axis = axis / (np.linalg.norm(axis) or 1.0)
-    tool = face.extrude(FreeCAD.Vector(*(axis * diag)))
+    # Bounded depth (see builder._boolean_clean_freeform): a full-diagonal
+    # half-space hollows out any material in the region's shadow.
+    from .builder import _sheet_sag
+    tol_abs = float(getattr(config, "organic_region_dev_tol_abs", 0.6)) if config else 0.6
+    depth = min(diag, _sheet_sag(surf, axis) + max(2.0, 4.0 * tol_abs))
+    tool = face.extrude(FreeCAD.Vector(*(axis * depth)))
     tool_solids = getattr(tool, "Solids", [])
     if not tool_solids:
         raise ValueError("region tool is not a solid")
@@ -413,7 +418,7 @@ def boolean_clean_region(solid, surf, region, Part, config=None):
     # it cheaply so the caller defers the region instead of hanging.
     if not tool.isValid():
         raise ValueError("region tool self-intersects (invalid extrude)")
-    expected_vol = float(face.Area) * float(diag)
+    expected_vol = float(face.Area) * float(depth)
     if expected_vol > 0 and tool.Volume < 0.25 * expected_vol:
         raise ValueError("region tool collapsed (wrapping extrude)")
     n_before = sum(1 for f in solid.Faces if "BSpline" in f.Surface.TypeId)
@@ -426,6 +431,10 @@ def boolean_clean_region(solid, surf, region, Part, config=None):
     solids = getattr(result, "Solids", [])
     if len(solids) != 1 or not solids[0].isValid():
         raise ValueError("region cut did not yield one valid solid")
+    removed = float(solid.Volume) - float(result.Volume)
+    skin = float(face.Area) * (2.0 * tol_abs + 0.5)
+    if removed > skin:
+        raise ValueError(f"region cut removed {removed:.0f} mm^3 (> {skin:.0f} skin)")
     n_after = sum(1 for f in result.Faces if "BSpline" in f.Surface.TypeId)
     if n_after <= n_before:
         raise ValueError("region cut planted no B-spline face")

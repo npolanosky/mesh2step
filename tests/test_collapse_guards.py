@@ -21,6 +21,7 @@ try:  # pragma: no cover - environment probe
     from mesh2step.freecad_env import ensure_freecad
 
     ensure_freecad(None)
+    import FreeCAD as App  # type: ignore
     import Part  # type: ignore
 
     HAVE_FREECAD = True
@@ -63,6 +64,38 @@ def test_shell_from_faces_fast_path_untouched():
     shell = _shell_from_faces(list(box.Faces), Part, msgs.append)
     assert len(shell.Faces) == 6
     assert msgs == []  # no flatten/drop lines on the happy path
+
+
+def test_shell_from_faces_keeps_main_group_despite_orphan_face():
+    """Deckelhalter: one orphan analytic face (a full cylinder sharing no edge)
+    made ``Part.Shell`` reject the whole list, and the old face-by-face fallback
+    then kept an arbitrary 658/8279 faces in 942 s. The connected-group fallback
+    must keep every face of the main group and drop only the orphan — even when
+    the list order puts an unconnected face before its neighbours."""
+    import time
+
+    from mesh2step.builder import _shell_from_faces
+
+    box = Part.makeBox(10, 10, 10)
+    orphan = Part.makeCylinder(2, 5, App.Vector(50, 50, 50)).Faces[0]
+    # Order matters for the old algorithm: a far face, then non-adjacent ones.
+    faces = [box.Faces[0], orphan, box.Faces[1], box.Faces[2], box.Faces[3],
+             box.Faces[4], box.Faces[5]]
+    msgs: list[str] = []
+    t0 = time.time()
+    shell = _shell_from_faces(faces, Part, msgs.append)
+    assert len(shell.Faces) == 6
+    assert any("disconnected dropped" in m or "sewn" in m for m in msgs)
+    assert time.time() - t0 < 10
+
+
+def test_edge_connected_groups_splits_disjoint_faces():
+    from mesh2step.builder import _edge_connected_groups
+
+    a = Part.makeBox(1, 1, 1)
+    b = Part.makeBox(1, 1, 1, App.Vector(5, 0, 0))
+    groups = _edge_connected_groups(list(a.Faces) + list(b.Faces))
+    assert sorted(len(g) for g in groups) == [6, 6]
 
 
 def test_shell_from_faces_drops_null_entries():

@@ -138,11 +138,15 @@ def _probe_writable(path: Path) -> tuple[bool, str | None]:
 
 
 _CHOWN_FIX = (
-    "If this is Docker with a `user:` override and a NAMED VOLUME created by an "
-    "earlier run (owned by another uid, e.g. the default 10001), fix the volume "
-    "ownership once:  docker run --rm -v mesh2step-web-data:/data alpine "
-    "chown -R <uid>:<gid> /data  (use the uid:gid from your `user:` line), "
-    "then restart the stack. See docker/README.md."
+    "If this is a Docker HOST BIND MOUNT: check the host path in the stack's "
+    "`volumes:` still exists — if it was moved or renamed, Docker silently "
+    "re-creates the old path as an empty root-owned directory. Point the mount "
+    "at the real directory and grant the container uid write access, e.g. "
+    "sudo setfacl -R -m u:<uid>:rwX -m d:u:<uid>:rwX <host-path>  "
+    "(uid from the `user:` line, default 10001). If it is a NAMED VOLUME created "
+    "by an earlier run under another uid, fix its ownership once:  docker run "
+    "--rm -v <volume>:/data alpine chown -R <uid>:<gid> /data, then restart the "
+    "stack. See docker/README.md."
 )
 
 
