@@ -57,12 +57,17 @@ def decimate(
         ms = _decimate_once(ml, v_in, f_in, target, params)
         dev = _hausdorff(ms)
         attempts.append({"target": int(target), "max_dev": dev})
-        if dev is None or dev <= max_dev or target * 2 >= len(f_in) or len(attempts) >= 4:
+        # At most ONE retry at twice the budget: the downstream booleans scale
+        # with face count, and an unbounded ladder took a messy 638-body mesh
+        # to 68k faces, where the boolean tier never finished (sw belt cover:
+        # >45 min). Past that, accept the best attempt; the pipeline's own
+        # rung ladder and the bbox/RTAF gates still apply.
+        if dev is None or dev <= max_dev or target * 2 >= len(f_in) or len(attempts) >= 2:
             break
         target *= 2
     stats["max_deviation_tol"] = max_dev
     stats["attempts"] = attempts
-    if dev is not None and dev > max_dev and target * 2 >= len(f_in):
+    if dev is not None and dev > max_dev and target * 2 >= len(f_in) and len(attempts) < 2:
         # Even ~half the input's faces is not faithful: keep the original mesh.
         stats["after_facets"] = int(len(faces))
         stats["kept_original"] = True

@@ -389,8 +389,13 @@ def convert(
             for i, tgt in enumerate(rungs):
                 if tgt is not None:
                     progress(f"Decimating boolean base {len(bfaces):,} -> ~{tgt:,} faces")
-                    dv, df, _ = meshprep.decimate_planar(bverts, bfaces, tgt)
-                    progress(f"Boolean base: {len(df):,} faces")
+                    dv, df, drep = meshprep.decimate_planar(bverts, bfaces, tgt)
+                    tries = (drep or {}).get("attempts") or []
+                    dev_note = ""
+                    if tries and tries[-1].get("max_dev") is not None:
+                        dev_note = (f" (max deviation {tries[-1]['max_dev']:.2f} mm"
+                                    f"{', after a 2x retry' if len(tries) > 1 else ''})")
+                    progress(f"Boolean base: {len(df):,} faces{dev_note}")
                 else:
                     dv, df = bverts, bfaces
                     if i > 0:
@@ -465,7 +470,8 @@ def convert(
                         stats["planarity_winning_ratio"] = round(ratio, 4)
                 try:
                     cand_shape, cand_built = builder.build_boolean_clean_solid(
-                        dv, df, bcfg, on_progress=progress
+                        dv, df, bcfg, on_progress=progress,
+                        reference_mesh=(bverts, bfaces),
                     )
                 except Exception:
                     if tgt is None:

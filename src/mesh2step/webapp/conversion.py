@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -111,12 +112,36 @@ def run_worker(job: dict, freecad_python: str, *, on_line=None,
         )
         if on_start is not None:
             on_start(proc)
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            line = line.rstrip()
-            if line and on_line is not None:
-                on_line(line)
-        proc.wait(timeout=timeout)
+        # Wall-clock watchdog. ``proc.wait(timeout=...)`` alone never fires: the
+        # stdout loop below only ends when the worker exits, so a hung
+        # conversion (a 339k-facet last-resort faceted build) ran for hours
+        # past the 30-minute ceiling. The timer kills the whole process tree.
+        timed_out = threading.Event()
+
+        def _expire():
+            timed_out.set()
+            kill_process_tree(proc)
+
+        watchdog = None
+        if timeout and timeout > 0:
+            watchdog = threading.Timer(float(timeout), _expire)
+            watchdog.daemon = True
+            watchdog.start()
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                line = line.rstrip()
+                if line and on_line is not None:
+                    on_line(line)
+            proc.wait()
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
+        if timed_out.is_set():
+            raise WorkerError(
+                f"conversion timed out after {timeout / 60:.0f} min (server limit "
+                f"MESH2STEP_WEB_TIMEOUT={timeout:.0f}s) — the mesh may be too large "
+                f"or broken for a watertight rebuild; try the faceted option")
         # A negative returncode is death-by-signal (SIGKILL/SIGTERM from a
         # cancel). No result file after a signal => treat as cancellation, not a
         # generic worker crash, so the UI shows "cancelled" rather than "failed".

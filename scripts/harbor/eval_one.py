@@ -56,6 +56,13 @@ def main() -> int:
     ap.add_argument("--threshold", type=float, default=0.3)
     a = ap.parse_args()
 
+    # The live service puts its provisioned prep deps (manifold3d, pymeshlab...)
+    # on the path; without them the self-intersection union is silently skipped
+    # and results diverge from production. Mirror that.
+    import glob
+    for d in sorted(glob.glob("/opt/mesh2step-state/mesh2step/pydeps/*")):
+        if d not in sys.path:
+            sys.path.append(d)
     sys.path.insert(0, os.path.join(a.repo, "src"))
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import mesh2step
@@ -67,7 +74,13 @@ def main() -> int:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     opts = dict(DEFAULT_OPTIONS, **(json.loads(a.options) if a.options else {}))
-    result = {"input": a.input, "options": opts, "mesh2step": mesh2step.__file__}
+    try:
+        import manifold3d  # noqa: F401
+        have_manifold = True
+    except Exception:  # noqa: BLE001
+        have_manifold = False
+    result = {"input": a.input, "options": opts, "mesh2step": mesh2step.__file__,
+              "manifold3d": have_manifold}
     t0 = time.time()
     log = open(out / "progress.log", "w", buffering=1)
 

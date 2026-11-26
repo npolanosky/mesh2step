@@ -363,6 +363,35 @@ def _apply_sphere_ball_ops(solid, spheres, Part, progress, *, bbox_guard,
             max_bbox_growth=bbox_guard)
         if not ok:
             continue
+        # Silhouette guard: a correct cap trues up a rounded corner or dome that
+        # lies INSIDE the part's outline, so it can only move a bounding-box side
+        # by its chordal sagitta (sub-0.1 mm). The relative 2% bbox guard admits
+        # a 0.6 mm outward bulge on a 40 mm part (Skadis hook tip: +0.62 mm on
+        # three sides at once), so also bound each side's growth absolutely.
+        grow = _bbox_side_growth(solid, candidate)
+        if grow > 0.1:
+            # Allow the chordal sagitta of a coarse dome whose apex is no vertex.
+            edge0 = None
+            if resolution is not None:
+                try:
+                    edge0 = resolution.edge_for(sph.face_indices)
+                except Exception:  # noqa: BLE001
+                    edge0 = None
+            sag = (edge0 * edge0) / (8.0 * float(sph.radius)) if edge0 else 0.0
+            if grow > max(0.1, 2.0 * sag):
+                progress(f"  sphere reverted: cap @ R={sph.radius:.1f} pushes the "
+                         f"part outline out by {grow:.2f} mm")
+                continue
+        if mesh_tree is not None and config is not None:
+            ok_f, dev, tol = _new_face_check(
+                solid, candidate, mesh_tree, ("Sphere",), float(sph.radius),
+                sph.center, 2.0 * float(sph.radius) + 2.0, config,
+                feature_edge=(resolution.edge_for(sph.face_indices)
+                              if resolution is not None else None))
+            if not ok_f:
+                progress(f"  sphere reverted: cap @ R={sph.radius:.1f} surface is "
+                         f"{dev:.2f} mm off the input (> {tol:.2f})")
+                continue
         # Local deviation guard (task §3): a bulging cap next to a fillet — the
         # exact port_cover/patton artifact — barely moves the global RTAF but
         # plants a surface mm off the mesh right at the cap. Revert any op whose
@@ -400,7 +429,8 @@ def _apply_sphere_ball_ops(solid, spheres, Part, progress, *, bbox_guard,
 
 
 def _apply_swept_lens_ops(solid, profiles: list[SweptProfile], Part, progress,
-                          max_ops: int = 200, config: ConversionConfig | None = None) -> tuple:
+                          max_ops: int = 200, config: ConversionConfig | None = None,
+                          mesh_tree=None, resolution=None) -> tuple:
     """Apply one boolean lens op per fitted swept-arc segment to a valid solid.
 
     Shared by both tiers: the sew tier runs it on the closed reconstructed
@@ -440,6 +470,23 @@ def _apply_swept_lens_ops(solid, profiles: list[SweptProfile], Part, progress,
                        bb.YMax - bounds0[4], bb.ZMax - bounds0[5])
             if grow > 0.2:
                 raise ValueError(f"swept lens op rejected: bbox grew {grow:.2f} mm")
+        # New-face guard: the arc surface this lens planted must lie on the input
+        # mesh (a mis-fit / mis-classified arc keeps the solid valid and inside
+        # the bbox). Judged on the op's OWN face, not the region, so existing
+        # error nearby can neither hide a bad arc nor veto a good one.
+        if mesh_tree is not None and config is not None:
+            lo, hi = _seg_range(p, g)
+            ctr = p.point3d(_arc_mid_point2(g)) + 0.5 * (lo + hi) * p.axis
+            reach = float(g.radius) + 0.5 * (hi - lo) + 5.0
+            ok_f, dev, tol = _new_face_check(
+                s, candidate, mesh_tree, ("Cylinder", "SurfaceOfExtrusion"),
+                float(g.radius), ctr, reach, config,
+                feature_edge=(resolution.edge_for(p.face_indices)
+                              if resolution is not None else None))
+            if not ok_f:
+                progress(f"  swept arc reverted: R={g.radius:.2f} surface is {dev:.2f} mm "
+                         f"off the input (> {tol:.2f})")
+                raise ValueError("swept lens op rejected: new-face guard")
         if deep:
             _check_no_self_intersection(candidate)
         return candidate
@@ -575,6 +622,8 @@ def _annotate_profile(vertices, faces_sub, profile: SweptProfile, normals, areas
     n2u = n2 / (n2n[:, None] + 1e-12)
     ar = areas[idx]
     extent = profile.axial_max - profile.axial_min
+    # Axial coordinate of every facet vertex (0 at the min-axial rail).
+    vax = (vertices[faces_sub[idx]] - profile.origin) @ profile.axis   # (n, 3)
     for seg in profile.segments:
         if seg.kind != "arc" or seg.radius <= 1e-9:
             continue
@@ -605,9 +654,30 @@ def _annotate_profile(vertices, faces_sub, profile: SweptProfile, normals, areas
             seg.outward = None
             continue
         seg.outward = bool(mean_align > 0)
-        expected = span * seg.radius * extent
+        # The arc's own axial range, from its facets (see ProfileSegment.ax_lo).
+        zone_ax = vax[in_zone]
+        lo = max(0.0, float(zone_ax.min()))
+        hi = min(extent, float(zone_ax.max()))
+        if hi - lo > 1e-6:
+            seg.ax_lo, seg.ax_hi = lo, hi
+        seg_extent = _seg_extent(profile, seg)
+        expected = span * seg.radius * seg_extent
         seg.covered = bool(expected > 1e-9
                            and float(ar[in_zone].sum()) >= 0.8 * expected)
+
+
+def _seg_range(profile: SweptProfile, seg) -> tuple[float, float]:
+    """The segment's axial range (profile coordinate), defaulting to the profile."""
+    lo = getattr(seg, "ax_lo", None)
+    hi = getattr(seg, "ax_hi", None)
+    if lo is None or hi is None:
+        return 0.0, float(profile.axial_max - profile.axial_min)
+    return float(lo), float(hi)
+
+
+def _seg_extent(profile: SweptProfile, seg) -> float:
+    lo, hi = _seg_range(profile, seg)
+    return hi - lo
 
 
 def _detect_gears(vertices, faces, config: ConversionConfig, progress):
@@ -684,7 +754,8 @@ def _swept_arc_lens_tool(profile: SweptProfile, seg, Part, pad: float):
     p1s = c2 + (seg.p1 - c2) * scale
     pms = c2 + (_arc_mid_point2(seg) - c2) * scale
     axis = profile.axis
-    shift = -pad * axis
+    lo, hi = _seg_range(profile, seg)
+    shift = (lo - pad) * axis
     P0 = profile.point3d(p0s) + shift
     P1 = profile.point3d(p1s) + shift
     Pm = profile.point3d(pms) + shift
@@ -692,8 +763,7 @@ def _swept_arc_lens_tool(profile: SweptProfile, seg, Part, pad: float):
     arc = Part.Arc(_vec(P1), _vec(Pm), _vec(P0)).toShape()
     wire = Part.Wire([chord, arc])
     face = Part.Face(wire)
-    extent = profile.axial_max - profile.axial_min
-    return face.extrude(_vec(axis * (extent + 2.0 * pad)))
+    return face.extrude(_vec(axis * ((hi - lo) + 2.0 * pad)))
 
 
 def _guarded_cut(solid, tool, max_removed_frac: float = 0.5):
@@ -733,9 +803,9 @@ def _swept_arc_cylinder_tool(profile: SweptProfile, seg, Part, pad: float):
     """
     R = float(seg.radius) + _clean_cut_eps(float(seg.radius))
     axis = profile.axis
-    base = profile.point3d(seg.center) - pad * axis
-    extent = profile.axial_max - profile.axial_min
-    return Part.makeCylinder(R, float(extent + 2.0 * pad), _vec(base), _vec(axis))
+    lo, hi = _seg_range(profile, seg)
+    base = profile.point3d(seg.center) + (lo - pad) * axis
+    return Part.makeCylinder(R, float((hi - lo) + 2.0 * pad), _vec(base), _vec(axis))
 
 
 def _boolean_clean_swept(solid, profile: SweptProfile, seg, Part):
@@ -2619,6 +2689,17 @@ def _repair_nonmanifold(vertices: np.ndarray, faces: np.ndarray):
     return verts, tris
 
 
+def _bbox_side_growth(before, after) -> float:
+    """Largest outward move (mm) of any of the six bounding-box faces
+    (0.0 if either box can't be read — the guard then simply doesn't apply)."""
+    try:
+        b, a = before.BoundBox, after.BoundBox
+        return float(max(0.0, b.XMin - a.XMin, b.YMin - a.YMin, b.ZMin - a.ZMin,
+                         a.XMax - b.XMax, a.YMax - b.YMax, a.ZMax - b.ZMax))
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
 def _bbox_dims(shape):
     """Sorted (desc) bounding-box side lengths of a shape, as a tuple."""
     b = shape.BoundBox
@@ -2980,26 +3061,201 @@ def _try_boolean_step(current_solid, fn, *, max_bbox_growth: float | None = None
     return candidate, True
 
 
-def _mesh_kdtree(vertices: np.ndarray, faces: np.ndarray):
-    """Build a KD-tree over the input mesh's triangle vertices + centroids.
+def _closest_point_on_triangles(p, a, b, c):
+    """Vectorised closest point on triangles (a,b,c) to points p (all (N,3)).
+    Ericson, Real-Time Collision Detection 5.1.5."""
+    ab, ac, ap = b - a, c - a, p - a
+    d1 = (ab * ap).sum(1); d2 = (ac * ap).sum(1)
+    bp = p - b; d3 = (ab * bp).sum(1); d4 = (ac * bp).sum(1)
+    cp = p - c; d5 = (ab * cp).sum(1); d6 = (ac * cp).sum(1)
+    vc = d1 * d4 - d3 * d2; vb = d5 * d2 - d1 * d6; va = d3 * d6 - d5 * d4
+    den = va + vb + vc
+    den = np.where(den == 0, 1e-30, den)
+    res = a + ab * (vb / den)[:, None] + ac * (vc / den)[:, None]
+    e = d4 - d3; f = d5 - d6
+    m = (va <= 0) & (e >= 0) & (f >= 0)
+    t = e / np.where(e + f == 0, 1e-30, e + f); res[m] = (b + (c - b) * t[:, None])[m]
+    m = (vb <= 0) & (d2 >= 0) & (d6 <= 0)
+    t = d2 / np.where(d2 - d6 == 0, 1e-30, d2 - d6); res[m] = (a + ac * t[:, None])[m]
+    m = (vc <= 0) & (d1 >= 0) & (d3 <= 0)
+    t = d1 / np.where(d1 - d3 == 0, 1e-30, d1 - d3); res[m] = (a + ab * t[:, None])[m]
+    m = (d6 >= 0) & (d5 <= d6); res[m] = c[m]
+    m = (d3 >= 0) & (d4 <= d3); res[m] = b[m]
+    m = (d1 <= 0) & (d2 <= 0); res[m] = a[m]
+    return res
 
-    Shared once per ``build_boolean_clean_solid`` run by the local deviation
-    guard. Points to query against are drawn on freshly-built analytic op
-    surfaces; the nearest tree point is a cheap proxy for the true point-to-mesh
-    distance (vertices + centroids sample the surface densely enough that a
-    genuine mm-scale bulge reads clearly, while a correctly-inscribed cap reads
-    near zero). Returns ``(tree, None)`` or ``(None, None)`` if scipy is absent.
-    """
-    try:
+
+def _bisect_triangles(tri: np.ndarray, max_edge: float, max_out: int = 400_000):
+    """Split triangles along their longest edge until every edge <= max_edge,
+    so a KD-tree over the pieces' centroids finds the truly nearest one."""
+    out = []
+    total = 0
+    while len(tri):
+        L = np.stack([np.linalg.norm(tri[:, 1] - tri[:, 0], axis=1),
+                      np.linalg.norm(tri[:, 2] - tri[:, 1], axis=1),
+                      np.linalg.norm(tri[:, 0] - tri[:, 2], axis=1)], 1)
+        ok = L.max(1) <= max_edge
+        out.append(tri[ok]); total += int(ok.sum())
+        tri, L = tri[~ok], L[~ok]
+        if not len(tri):
+            break
+        if total + 2 * len(tri) > max_out:     # budget: keep the rest as-is
+            out.append(tri)
+            break
+        e = L.argmax(1)
+        idx = np.stack([e % 3, (e + 1) % 3, (e + 2) % 3], 1)
+        R = np.take_along_axis(tri, idx[:, :, None].repeat(3, 2), 1)
+        mid = (R[:, 0] + R[:, 1]) / 2
+        tri = np.concatenate([np.stack([R[:, 0], mid, R[:, 2]], 1),
+                              np.stack([mid, R[:, 1], R[:, 2]], 1)])
+    return np.concatenate(out) if out else np.zeros((0, 3, 3))
+
+
+class _MeshDistance:
+    """Exact point-to-mesh distance with a KD-tree ``query`` interface.
+
+    The old guard measured to the nearest mesh VERTEX/CENTROID, which reads high
+    next to large flat triangles (Skadis: 1.19 mm "deviation" for a cap whose
+    true distance was 0.35 mm), wrongly reverting correct sphere caps. This
+    bisects the mesh into small pieces, finds candidate pieces by centroid and
+    takes the exact closest point among them."""
+
+    def __init__(self, vertices, faces, k: int = 12):
         from scipy.spatial import cKDTree
-    except Exception:  # noqa: BLE001 - guard degrades to a no-op without scipy
-        return None
+        tri = np.asarray(vertices, float)[np.asarray(faces)]
+        diag = float(np.linalg.norm(tri.reshape(-1, 3).max(0) - tri.reshape(-1, 3).min(0)))
+        self.T = _bisect_triangles(tri, max(1.5, 0.01 * diag))
+        self.tree = cKDTree(self.T.mean(axis=1))
+        self.k = min(k, len(self.T))
+        # Original (un-bisected) triangles: their edge lengths tell how coarse
+        # the input is near a feature (chordal sagitta allowance).
+        self._T0c = cKDTree(tri.mean(axis=1))
+        self._T0edge = np.max(np.stack([np.linalg.norm(tri[:, 1] - tri[:, 0], axis=1),
+                                        np.linalg.norm(tri[:, 2] - tri[:, 1], axis=1),
+                                        np.linalg.norm(tri[:, 0] - tri[:, 2], axis=1)], 1), 1)
+
+    def local_edge(self, points) -> float:
+        """Median longest-edge of the input triangles nearest ``points`` — how
+        coarsely the input tessellates the surface those points lie on (big
+        flat triangles elsewhere in the region must not inflate it)."""
+        _, j = self._T0c.query(np.atleast_2d(np.asarray(points, float)))
+        return float(np.median(self._T0edge[np.atleast_1d(j)]))
+
+    def query(self, pts, k: int = 1):
+        pts = np.asarray(pts, float)
+        _, idx = self.tree.query(pts, k=self.k)
+        idx = np.atleast_2d(idx).reshape(len(pts), -1)
+        best = np.full(len(pts), np.inf)
+        for j in range(idx.shape[1]):
+            T = self.T[idx[:, j]]
+            q = _closest_point_on_triangles(pts, T[:, 0], T[:, 1], T[:, 2])
+            best = np.minimum(best, np.linalg.norm(q - pts, axis=1))
+        return best, None
+
+
+def _face_key(f):
+    cm = f.CenterOfMass
+    return (round(float(f.Area), 3), round(cm.x, 2), round(cm.y, 2), round(cm.z, 2))
+
+
+def _new_analytic_faces(prev, result, kinds: tuple, radius: float | None,
+                        center, reach: float) -> list:
+    """Faces of ``result`` of a surface type in ``kinds`` (and, for curved kinds,
+    ~``radius``) within ``reach`` of ``center`` that ``prev`` did not have —
+    i.e. the analytic surface the op just planted."""
     try:
-        tri = vertices[faces]                       # (F,3,3)
-        cent = tri.mean(axis=1)                      # (F,3)
-        pts = np.vstack((vertices, cent))
-        return cKDTree(pts)
+        before = {_face_key(f) for f in prev.Faces if type(f.Surface).__name__ in kinds}
     except Exception:  # noqa: BLE001
+        before = set()
+    c = np.asarray(center, float)
+    out = []
+    for f in result.Faces:
+        try:
+            su = f.Surface
+            if type(su).__name__ not in kinds:
+                continue
+            if radius is not None and hasattr(su, "Radius") and abs(su.Radius - radius) > \
+                    max(0.1, 0.05 * radius):
+                continue
+            if _face_key(f) in before:
+                continue
+            cm = f.CenterOfMass
+            if np.linalg.norm(np.array([cm.x, cm.y, cm.z]) - c) > reach:
+                continue
+            out.append(f)
+        except Exception:  # noqa: BLE001
+            continue
+    return out
+
+
+def _facet_edge(vertices, faces, idx) -> float | None:
+    """Median longest-edge of the given facets (the feature's chord length)."""
+    try:
+        idx = np.asarray(list(idx), dtype=int)
+        if idx.size == 0:
+            return None
+        t = np.asarray(vertices)[np.asarray(faces)[idx]]
+        e = np.max(np.stack([np.linalg.norm(t[:, 1] - t[:, 0], axis=1),
+                             np.linalg.norm(t[:, 2] - t[:, 1], axis=1),
+                             np.linalg.norm(t[:, 0] - t[:, 2], axis=1)], 1), 1)
+        return float(np.median(e))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _new_face_check(prev, result, ref, kinds: tuple, radius: float | None,
+                    center, reach: float, config,
+                    feature_edge: float | None = None) -> tuple[bool, float | None, float]:
+    """Does the analytic surface an op just planted lie on the INPUT mesh?
+
+    Measures every new face (tessellated, vertices + triangle centroids) by exact
+    distance to the full-resolution input mesh ``ref`` (a ``_MeshDistance``).
+    Region before/after comparisons let a new error hide behind an existing one
+    (dock: a 3.8 mm sphere passed because a wrong cylinder cut had already made
+    the region 4.6 mm off); this judges the op's own geometry. Tolerance: an
+    absolute floor plus the chordal sagitta the input's own triangles allow at
+    this radius (a correct surface on a coarse mesh sits that far off the
+    chords). Returns ``(ok, max_dev, tol)``; passes when nothing measurable.
+    """
+    if ref is None or config is None or not getattr(config, "new_face_guard", True):
+        return True, None, 0.0
+    faces = _new_analytic_faces(prev, result, kinds, radius, center, reach)
+    if not faces:
+        return True, None, 0.0
+    pts = []
+    for f in faces:
+        try:
+            P, tris = f.tessellate(0.02)
+            if not P:
+                continue
+            A = np.array([[p.x, p.y, p.z] for p in P], float)
+            if tris:
+                A = np.vstack((A, A[np.asarray(tris, int)].mean(axis=1)))
+            pts.append(A)
+        except Exception:  # noqa: BLE001
+            continue
+    if not pts:
+        return True, None, 0.0
+    P = np.vstack(pts)
+    d, _ = ref.query(P)
+    dev = float(np.max(d))
+    # Chord length of the facets this op replaces (preferred), else of the input
+    # triangles nearest the new surface.
+    edge = feature_edge if feature_edge else ref.local_edge(P)
+    sag = (edge * edge) / (8.0 * float(radius)) if radius else 0.0
+    tol = max(float(getattr(config, "new_face_max_dev", 0.35)), 1.5 * sag + 0.1)
+    return dev <= tol, dev, tol
+
+
+def _mesh_kdtree(vertices: np.ndarray, faces: np.ndarray):
+    """Distance index over the input mesh for the local deviation guard.
+
+    Returns an object with a KD-tree-like ``query(pts, k=1) -> (dist, _)`` that
+    gives the EXACT point-to-mesh-surface distance (see ``_MeshDistance``), or
+    None if scipy is absent (the guard then degrades to a pass)."""
+    try:
+        return _MeshDistance(vertices, faces)
+    except Exception:  # noqa: BLE001 - guard degrades to a no-op without scipy
         return None
 
 
@@ -3022,26 +3278,41 @@ def _region_surface_points(shape, center, radius, Part, *, n: int):
     # Tessellation deflection scaled to the region so a small cap still yields
     # several sample points across its span.
     defl = max(0.05, 0.05 * float(radius))
+    # Visit faces NEAREST the region first, and never stop early on a quota:
+    # an early break let big neighbouring flats fill the sample before the op's
+    # own new face was reached (Skadis: a 0.73 mm cap bulge read as 0.6).
+    near = []
     for f in faces:
         try:
             bb = f.BoundBox
             fc = np.array([bb.Center.x, bb.Center.y, bb.Center.z])
-            if np.dot(fc - c, fc - c) > (radius + bb.DiagonalLength) ** 2:
+            gap = float(np.linalg.norm(fc - c)) - 0.5 * bb.DiagonalLength
+            if gap > radius:
                 continue                          # face bbox nowhere near the ball
-            pts, _tris = f.tessellate(defl)
-            for vp in pts:
-                p = np.array([vp.x, vp.y, vp.z])
-                if np.dot(p - c, p - c) <= r2:
-                    out.append(p)
+            near.append((gap, f))
         except Exception:  # noqa: BLE001
             continue
-        if len(out) >= 4 * n:
+    near.sort(key=lambda t: t[0])
+    for _gap, f in near:
+        try:
+            pts, tris = f.tessellate(defl)
+            if not pts:
+                continue
+            P = np.array([[vp.x, vp.y, vp.z] for vp in pts], dtype=float)
+            if tris:
+                # Triangle centroids sample face INTERIORS, where a bulge peaks.
+                P = np.vstack((P, P[np.asarray(tris, dtype=int)].mean(axis=1)))
+            d2 = np.einsum("ij,ij->i", P - c, P - c)
+            out.extend(P[d2 <= r2])
+        except Exception:  # noqa: BLE001
+            continue
+        if len(out) >= 40 * n:
             break
     if not out:
         return np.empty((0, 3))
     arr = np.asarray(out, dtype=float)
-    if len(arr) > n:
-        arr = arr[np.linspace(0, len(arr) - 1, n).astype(int)]
+    if len(arr) > 4 * n:
+        arr = arr[np.linspace(0, len(arr) - 1, 4 * n).astype(int)]
     return arr
 
 
@@ -3065,7 +3336,9 @@ def _local_max_deviation(shape, tree, center, radius, Part, *, n: int) -> float 
 
 def _local_deviation_ok(prev_solid, candidate, tree, center, radius, Part,
                         config, *, edge: float | None = None,
-                        feature_radius: float | None = None) -> bool:
+                        feature_radius: float | None = None,
+                        feature_floor: float = 0.15,
+                        detail: dict | None = None) -> bool:
     """True if ``candidate``'s surface near (center, radius) does not deviate from
     the input mesh materially MORE than ``prev_solid``'s did there.
 
@@ -3093,12 +3366,15 @@ def _local_deviation_ok(prev_solid, candidate, tree, center, radius, Part,
         # The absolute floor (0.6 mm) is bigger than a small feature itself: a
         # 0.9 mm gouge in an R1.04 dish passed. Scale the allowance with the
         # feature; being too strict only leaves the cap faceted.
-        cap = max(0.15, float(getattr(config, "local_deviation_max_feature_frac", 0.3))
+        cap = max(feature_floor,
+                  float(getattr(config, "local_deviation_max_feature_frac", 0.3))
                   * float(feature_radius))
         tol = min(tol, cap)
         if dev_before is not None:
             dev_before = min(dev_before, cap)
     ceiling = tol if dev_before is None else max(tol, dev_before)
+    if detail is not None:
+        detail.update(before=dev_before, after=dev_after, ceiling=ceiling)
     return dev_after <= ceiling
 
 
@@ -3107,6 +3383,7 @@ def build_boolean_clean_solid(
     faces: np.ndarray,
     config: ConversionConfig,
     on_progress=None,
+    reference_mesh: tuple | None = None,
 ):
     """Watertight faceted solid + boolean cut/fuse to make holes/cones analytic.
 
@@ -3338,8 +3615,12 @@ def build_boolean_clean_solid(
     # resolution gives each op its region-local edge length for the tolerance.
     mesh_tree = None
     dev_resolution = None
-    if getattr(config, "local_deviation_guard", True):
-        mesh_tree = _mesh_kdtree(vertices, faces)
+    # Deviation is judged against the FULL-resolution input when the caller has
+    # it (the base here is usually decimated, and decimation error would
+    # otherwise loosen every guard).
+    ref_v, ref_f = reference_mesh if reference_mesh is not None else (vertices, faces)
+    if getattr(config, "local_deviation_guard", True) or getattr(config, "new_face_guard", True):
+        mesh_tree = _mesh_kdtree(ref_v, ref_f)
         try:
             dev_resolution = mesh_resolution(vertices, faces, config)
         except Exception:  # noqa: BLE001
@@ -3358,12 +3639,26 @@ def build_boolean_clean_solid(
     except Exception:  # noqa: BLE001 - guard construction must not break the build
         bore_guards = []
 
+    def _cyl_op(s, c, rc):
+        r = _boolean_clean_cylinder(s, c, Part, radius=rc)
+        R = float(rc) + _clean_cut_eps(float(rc))
+        reach = R + abs(float(c.axial_max) - float(c.axial_min)) + 5.0
+        ok_f, dev, tol = _new_face_check(s, r, mesh_tree, ("Cylinder",), R,
+                                         c.axis_point, reach, config,
+                                         feature_edge=_facet_edge(vertices, faces,
+                                                                  c.face_indices))
+        if not ok_f:
+            progress(f"  cylinder reverted: R={rc:.2f} surface is {dev:.2f} mm off the "
+                     f"input (> {tol:.2f}; not a real hole/boss)")
+            raise ValueError("cylinder new-face guard")
+        return r
+
     cyl_ok = 0
     for i, cyl in enumerate(cylinders):
         r_cut = _design_radius(vertices, faces, cyl.axis_dir, cyl.axis_point,
                                cyl.face_indices, cyl.radius)
         solid, ok = _try_boolean_step(
-            solid, lambda s, c=cyl, rc=r_cut: _boolean_clean_cylinder(s, c, Part, radius=rc),
+            solid, lambda s, c=cyl, rc=r_cut: _cyl_op(s, c, rc),
             max_bbox_growth=bbox_guard)
         cyl_ok += ok
         if (i + 1) % 10 == 0 or i + 1 == len(cylinders):
@@ -3447,7 +3742,8 @@ def build_boolean_clean_solid(
     pre_swept = solid.copy()
     pre_rogue = set(_rogue_radii(solid, detected_r))
     solid, swept_ops, swept_arcs_ok, swept_walls_ok = _apply_swept_lens_ops(
-        solid, swept_profiles, Part, progress, config=config)
+        solid, swept_profiles, Part, progress, config=config,
+        mesh_tree=mesh_tree, resolution=dev_resolution)
     # ``swept_arcs_ok`` counts arc lens ops (for the features-cleaned tally, which
     # is arc-op granular); ``swept_walls_ok`` counts distinct walls (for the
     # reported ``swept_walls_built``, commensurable with ``swept_walls_detected``).

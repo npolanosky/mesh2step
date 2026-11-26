@@ -142,3 +142,21 @@ def test_cancelled_marker_is_emitted(tmp_path):
     out = proc.stdout.read() if proc.stdout is not None else ""
     proc.wait(timeout=5)
     assert CANCELLED_MARKER in out
+
+
+def test_run_worker_enforces_timeout(tmp_path):
+    """A hung conversion must be killed at the wall-clock limit. The timeout used
+    to be applied only after the worker's stdout closed — i.e. never, for a hang
+    (a 339k-facet last-resort build ran 74 min past a 30 min limit)."""
+    from mesh2step.webapp import conversion
+
+    fake = tmp_path / "fake_python"
+    # Answers the interpreter probe (``-c ...``) like a real Python; as the
+    # "worker" it prints a line and hangs, with a child holding stdout open.
+    fake.write_text('#!/bin/sh\nif [ "$1" = "-c" ]; then echo py3.11-x86_64; exit 0; fi\n'
+                    'echo started\nsleep 300 &\nsleep 300\n')
+    fake.chmod(0o755)
+    t0 = time.time()
+    with pytest.raises(conversion.WorkerError, match="timed out"):
+        conversion.run_worker({"mode": "convert"}, str(fake), timeout=1.5)
+    assert time.time() - t0 < 20

@@ -47,5 +47,6 @@ tests/data/real/*
 #LLM stuff
 ./claude
 
-# Corpus evaluation results (scripts/harbor/harbor.py eval)
-tests/data/corpus/.eval/
+# Failure corpus (meshes saved/flagged by the web app; synced from Harbor with
+# scripts/harbor/harbor.py pull-corpus — kept local, like tests/data/community/)
+tests/data/corpus/

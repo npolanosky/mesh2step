@@ -1123,6 +1123,13 @@ class ConversionConfig:
     local_deviation_max_rel: float = 1.5
     # ...but never more than this fraction of the feature's own radius (spheres).
     local_deviation_max_feature_frac: float = 0.3
+    # New-face guard: every analytic face a boolean op plants (hole/boss
+    # cylinder, sphere cap, swept arc) must lie within this distance (mm) of the
+    # FULL-resolution input mesh, plus the chordal sagitta the input's own
+    # triangles allow at that radius. Catches analytic fits on freeform patches
+    # (dock: 9 "holes" and 25 "spheres" that were bits of a curved shell).
+    new_face_guard: bool = True
+    new_face_max_dev: float = 0.35
     # Number of sample points drawn on the candidate op surface for the check
     # (kept small — this runs per successful op; the KD-tree query dominates).
     local_deviation_samples: int = 200

@@ -77,6 +77,18 @@ Lessons from past diagnoses — check these first:
 - Any cut/fuse tool sized by the part diagonal can hit unrelated features in its shadow.
 - Partial-coverage fits (arcs) must never be built as full primitives.
 - Guards with absolute floors (mm) can exceed small features; scale them with feature size.
+- Judge an op by its OWN new face against the full-resolution input (`_new_face_check`), not
+  by a region before/after comparison: existing error in a region hides new error (dock: wrong
+  "holes" and "spheres" on a freeform shell) and also vetoes good ops.
+- A swept profile merges walls of different lengths; each arc needs its own axial range.
+- Forcing a different tier is not automatically better: a part whose sew tier "closed" after
+  disabling repair ops got WORSE (sew-tier truing is weaker). Judge tier changes by end metrics.
+- Sub-mm features sit below typical mesh noise (~0.3 mm): don't reject them below that floor.
+- Experiments in throwaway containers need `-e PYTHONPATH=/opt/mesh2step-state/mesh2step/pydeps/py3.11-x86_64`
+  or manifold3d is silently missing and results diverge from production (`eval_one.py` and
+  `harbor.py test` already handle this). Put a hard `timeout` on every experiment.
+- Some corpus files are pathologically slow (`sw belt cover 2.stl`: 3.7 h in production); the
+  eval timeout (45 min) marks them `timeout` in both runs — that is not a regression.
 
 ### 4. Fix
 Edit `src/`. Add a regression test for each root cause (synthetic, FreeCAD-gated like

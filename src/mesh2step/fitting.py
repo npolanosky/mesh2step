@@ -1880,6 +1880,13 @@ class ProfileSegment:
     # makes a fuse unsafe (it would bridge the holes).
     outward: bool | None = None
     covered: bool = True
+    # The arc's OWN axial range (profile axial coordinate: 0 at the min-axial
+    # rail), from the facets that actually form it. A profile merges walls of
+    # different lengths; tools built over the whole profile extent fill notches
+    # where this arc doesn't exist (Skadis: a 5 mm D-shaped fin). None = the
+    # profile's full extent (legacy / not annotated).
+    ax_lo: float | None = None
+    ax_hi: float | None = None
 
 
 @dataclass

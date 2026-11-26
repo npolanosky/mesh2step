@@ -146,9 +146,9 @@ def cmd_test(a):
     tree = f"{REMOTE}/{a.name}"
     extra = " ".join(shlex.quote(x) for x in (a.pytest_args or [])) or "tests"
     inner = ("pip install -q --target /tmp/pt pytest httpx2 >/dev/null 2>&1; cd /repo && "
-             "PYTHONPATH=/repo/src:/tmp/pt HOME=/tmp python3 -c 'import mesh2step,sys; "
+             "PYTHONPATH=/repo/src:/tmp/pt:/opt/mesh2step-state/mesh2step/pydeps/py3.11-x86_64 HOME=/tmp python3 -c 'import mesh2step,sys; "
              "f=mesh2step.__file__; print(\"mesh2step from\", f); sys.exit(0 if f.startswith(\"/repo/\") else 3)' && "
-             f"PYTHONPATH=/repo/src:/tmp/pt HOME=/tmp python3 -m pytest -q -p no:cacheprovider {extra}")
+             f"PYTHONPATH=/repo/src:/tmp/pt:/opt/mesh2step-state/mesh2step/pydeps/py3.11-x86_64 HOME=/tmp python3 -m pytest -q -p no:cacheprovider {extra}")
     ssh(f"docker run --rm --shm-size 64m -v {tree}:/repo:ro --entrypoint /bin/sh "
         f"{live_image()} -c {shlex.quote(inner)}", check=False)
 
