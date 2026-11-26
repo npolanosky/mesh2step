@@ -213,6 +213,16 @@ select {
 }
 .flag-status { font-size: 12px; }
 .flag-status.flag-err { color: var(--err); font-weight: 600; }
+.flag-notes { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.flag-notes label { font-size: 12px; font-weight: 600; }
+.flag-notes .muted { font-weight: 400; opacity: 0.7; }
+.flag-notes textarea {
+  width: 100%; box-sizing: border-box; font: inherit; font-size: 13px;
+  padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; resize: vertical;
+}
+.flag-notes-row { display: flex; gap: 8px; align-items: center; }
+.note-list { margin: 0; padding-left: 18px; font-size: 12px; }
+.note-list:empty { display: none; }
 
 /* ---- log ---- */
 .log-card summary { cursor: pointer; font-weight: 600; }

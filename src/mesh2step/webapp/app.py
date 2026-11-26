@@ -357,24 +357,65 @@ def create_app(config: WebConfig | None = None, *, runner=None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Cannot re-run this job.")
         return {"id": job.id}
 
+    async def _note_from(request: Request) -> str:
+        """Optional ``{"note": "..."}`` JSON body (an empty/absent body is fine)."""
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001 - no/invalid body = no note
+            return ""
+        note = body.get("note") if isinstance(body, dict) else None
+        return note.strip() if isinstance(note, str) else ""
+
     @app.post("/api/jobs/{job_id}/flag")
-    def flag(job_id: str) -> dict:
-        """Flag a watertight result for improvement (failstore faceted_improvable)."""
+    async def flag(job_id: str, request: Request) -> dict:
+        """Flag a watertight result for improvement (failstore faceted_improvable).
+
+        An optional ``{"note": "..."}`` body records what the user saw (which
+        feature looks wrong, what it should be), stored on the corpus entry so
+        a later review starts from the user's own description."""
         job = store.get(job_id)
         if job is None or job.state != DONE:
             raise HTTPException(status_code=404, detail="No finished job to flag.")
         from .. import failstore
 
+        note = await _note_from(request)
         try:
             action = failstore.record_flag(
-                str(store.input_path(job_id)), job.result, dest=cfg.failures_dir)
+                str(store.input_path(job_id)), job.result, dest=cfg.failures_dir,
+                note=note, job_id=job_id)
         except Exception as exc:  # noqa: BLE001 - surface a clear reason to the UI
             raise HTTPException(status_code=500,
                                 detail=f"Flagging failed: {exc}") from exc
+        if action is not None and note:
+            action = {**action, "notes": [note[:failstore.NOTE_MAX_CHARS]]}
         job.corpus_action = action
         # Persist so a reopened (or post-restart) job still shows as flagged.
         store._persist(job)
         return {"action": action}
+
+    @app.post("/api/jobs/{job_id}/note")
+    async def add_note(job_id: str, request: Request) -> dict:
+        """Add another note to an already-flagged job's corpus entry."""
+        job = store.get(job_id)
+        action = job.corpus_action if job is not None else None
+        if not action or not action.get("sha256"):
+            raise HTTPException(status_code=404, detail="Job is not in the corpus yet — flag it first.")
+        note = await _note_from(request)
+        if not note:
+            raise HTTPException(status_code=400, detail="Empty note.")
+        from .. import failstore
+
+        try:
+            rec = failstore.add_note(action["sha256"], note, dest=cfg.failures_dir,
+                                     job_id=job_id)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"Saving note failed: {exc}") from exc
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Corpus entry not found.")
+        job.corpus_action = {**action,
+                             "notes": list(action.get("notes") or []) + [rec["note"]]}
+        store._persist(job)
+        return {"note": rec, "action": job.corpus_action}
 
     # ---- streaming progress (SSE) ---------------------------------------- #
     @app.get("/api/jobs/{job_id}/events")

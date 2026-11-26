@@ -5,6 +5,8 @@ Everything heavy runs on Harbor (`ssh harbor`) inside throwaway containers of
 the production image, because FreeCAD is not installed on the dev machine.
 
   harbor.py pull-corpus                 rsync the live failure corpus to tests/data/corpus
+                                        (lists new entries and any new user notes)
+  harbor.py notes                       every corpus entry with user notes
   harbor.py stage NAME [--ref REF]      copy a tree to /tmp/m2s_dev/NAME (worktree, or a git ref)
   harbor.py test NAME [-- pytest args]  run pytest in the image against that tree
   harbor.py eval NAME [--match S ...]   convert corpus files with that tree, collect metrics
@@ -59,9 +61,14 @@ def corpus_source() -> str:
     return src
 
 
+def _notes(entry: dict) -> list[str]:
+    return [n.get("note", "") for n in entry.get("notes") or [] if n.get("note")]
+
+
 def cmd_pull_corpus(a):
     src = corpus_source()
     before = _manifest_keys()
+    notes_before = {k: len(_notes(e)) for k, e in _manifest().get("files", {}).items()}
     LOCAL_CORPUS.mkdir(parents=True, exist_ok=True)
     subprocess.run(["rsync", "-a", "--exclude", ".write-probe", "--exclude", ".eval",
                     "-e", "ssh -o BatchMode=yes", f"{HOST}:{src}/", f"{LOCAL_CORPUS}/"],
@@ -74,6 +81,29 @@ def cmd_pull_corpus(a):
         e = m["files"][k]
         print(f"  [{e.get('category')}] {e.get('file')}  first_seen={e.get('first_seen')}")
         print(f"      {str(e.get('error', ''))[:200]}")
+        for n in e.get("notes") or []:
+            print(f"      NOTE ({n.get('date')}, job {n.get('job_id')}): {n.get('note')}")
+    renoted = [k for k, e in m.get("files", {}).items()
+               if k not in new and len(_notes(e)) > notes_before.get(k, 0)]
+    if renoted:
+        print(f"{len(renoted)} existing entr(ies) with NEW notes:")
+        for k in renoted:
+            e = m["files"][k]
+            print(f"  [{e.get('category')}] {e.get('file')}")
+            for n in (e.get("notes") or [])[notes_before.get(k, 0):]:
+                print(f"      NOTE ({n.get('date')}, job {n.get('job_id')}): {n.get('note')}")
+
+
+def cmd_notes(a):
+    """Every corpus entry that carries user notes (from the local copy)."""
+    m = _manifest()
+    rows = [(e, e.get("notes") or []) for e in m.get("files", {}).values() if e.get("notes")]
+    if not rows:
+        print("no notes in the local corpus manifest (run pull-corpus first)")
+    for e, notes in sorted(rows, key=lambda r: r[1][-1].get("date", ""), reverse=True):
+        print(f"[{e.get('category')}] {e.get('file')}")
+        for n in notes:
+            print(f"    {n.get('date')}  job {n.get('job_id')}: {n.get('note')}")
 
 
 def _manifest() -> dict:
@@ -114,8 +144,8 @@ def cmd_stage(a):
 
 def cmd_test(a):
     tree = f"{REMOTE}/{a.name}"
-    extra = " ".join(shlex.quote(x) for x in (a.pytest_args or [])) or "tests --ignore=tests/test_webapp.py"
-    inner = ("pip install -q --target /tmp/pt pytest >/dev/null 2>&1; cd /repo && "
+    extra = " ".join(shlex.quote(x) for x in (a.pytest_args or [])) or "tests"
+    inner = ("pip install -q --target /tmp/pt pytest httpx2 >/dev/null 2>&1; cd /repo && "
              "PYTHONPATH=/repo/src:/tmp/pt HOME=/tmp python3 -c 'import mesh2step,sys; "
              "f=mesh2step.__file__; print(\"mesh2step from\", f); sys.exit(0 if f.startswith(\"/repo/\") else 3)' && "
              f"PYTHONPATH=/repo/src:/tmp/pt HOME=/tmp python3 -m pytest -q -p no:cacheprovider {extra}")
@@ -247,6 +277,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
     sp.add_parser("pull-corpus").set_defaults(fn=cmd_pull_corpus)
+    sp.add_parser("notes").set_defaults(fn=cmd_notes)
     p = sp.add_parser("stage"); p.add_argument("name"); p.add_argument("--ref"); p.set_defaults(fn=cmd_stage)
     p = sp.add_parser("test"); p.add_argument("name"); p.add_argument("pytest_args", nargs="*")
     p.set_defaults(fn=cmd_test)

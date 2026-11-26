@@ -422,6 +422,51 @@ def test_flag_for_improvement(tmp_path, monkeypatch):
     assert d2["corpus_action"]["category"] == "faceted_improvable"
 
 
+def test_flag_with_note_and_add_note(tmp_path, monkeypatch):
+    """A flag can carry the user's description of what's wrong; it lands on the
+    corpus entry (``notes`` + the flag history event, with the job id) so a
+    later review starts from it. More notes can be added after flagging."""
+    client = _client(tmp_path, monkeypatch)
+    job_id = _convert(client)
+    _wait_done(client, job_id)
+    r = client.post(f"/api/jobs/{job_id}/flag", json={"note": "  hex caps came out round  "})
+    assert r.status_code == 200
+    assert r.json()["action"]["notes"] == ["hex caps came out round"]
+    manifest = json.loads((tmp_path / "corpus" / "manifest.json").read_text())
+    entry = next(iter(manifest["files"].values()))
+    assert entry["notes"][0]["note"] == "hex caps came out round"
+    assert entry["notes"][0]["job_id"] == job_id
+    assert entry["history"][-1]["note"] == "hex caps came out round"
+
+    r = client.post(f"/api/jobs/{job_id}/note", json={"note": "side wall is wavy"})
+    assert r.status_code == 200
+    assert r.json()["action"]["notes"] == ["hex caps came out round", "side wall is wavy"]
+    manifest = json.loads((tmp_path / "corpus" / "manifest.json").read_text())
+    entry = next(iter(manifest["files"].values()))
+    assert [n["note"] for n in entry["notes"]] == ["hex caps came out round",
+                                                  "side wall is wavy"]
+    # Notes are shown again when the job is reopened.
+    assert client.get(f"/api/jobs/{job_id}").json()["corpus_action"]["notes"][-1] == \
+        "side wall is wavy"
+    assert client.post(f"/api/jobs/{job_id}/note", json={"note": "  "}).status_code == 400
+
+
+def test_note_requires_flag_first(tmp_path, monkeypatch):
+    client = _client(tmp_path, monkeypatch)
+    job_id = _convert(client)
+    _wait_done(client, job_id)
+    assert client.post(f"/api/jobs/{job_id}/note", json={"note": "x"}).status_code == 404
+
+
+def test_flag_without_body_still_works(tmp_path, monkeypatch):
+    client = _client(tmp_path, monkeypatch)
+    job_id = _convert(client)
+    _wait_done(client, job_id)
+    r = client.post(f"/api/jobs/{job_id}/flag")
+    assert r.status_code == 200
+    assert "notes" not in r.json()["action"]
+
+
 def test_queueing_two_jobs(tmp_path, monkeypatch):
     """A second conversion submitted while the first runs must queue, not crash."""
     order: list[str] = []

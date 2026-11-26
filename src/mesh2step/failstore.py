@@ -231,8 +231,42 @@ def record_result(input_path: str | Path, result: dict | None,
         return None
 
 
+NOTE_MAX_CHARS = 2000
+
+
+def _note_event(note: str | None, job_id: str | None) -> dict:
+    """The user-note fields stored on a flag event (empty when there is no note)."""
+    ev: dict = {}
+    note = (note or "").strip()
+    if note:
+        ev["note"] = note[:NOTE_MAX_CHARS]
+    if job_id:
+        ev["job_id"] = str(job_id)
+    return ev
+
+
+def add_note(sha256: str, note: str, dest: str | Path | None = None,
+             job_id: str | None = None) -> dict | None:
+    """Append a user note to an existing corpus entry (e.g. a second thought
+    after flagging). Returns the stored note record, or None if the entry or
+    note is missing."""
+    ev = _note_event(note, job_id)
+    if "note" not in ev:
+        return None
+    dest_dir = resolve_dest(str(dest) if dest is not None else None)
+    manifest = _load_manifest(dest_dir)
+    entry = manifest.get("files", {}).get(sha256)
+    if entry is None:
+        return None
+    rec = {"date": _now(), **ev}
+    entry.setdefault("notes", []).append(rec)
+    _save_manifest(dest_dir, manifest)
+    return rec
+
+
 def record_flag(input_path: str | Path, result: dict | None,
-                dest: str | Path | None = None, log=None) -> dict | None:
+                dest: str | Path | None = None, log=None,
+                note: str | None = None, job_id: str | None = None) -> dict | None:
     """User-initiated flag: keep a *watertight* result whose remaining faceted
     surfaces should be reconstructed better in a future version.
 
@@ -261,7 +295,8 @@ def record_flag(input_path: str | Path, result: dict | None,
     try:
         return _record(Path(input_path), result, resolve_dest(
             str(dest) if dest is not None else None), _log,
-            category="faceted_improvable", outcome="flagged", summary=summary)
+            category="faceted_improvable", outcome="flagged", summary=summary,
+            extra=_note_event(note, job_id))
     except Exception as exc:  # noqa: BLE001
         _log(f"⚠ failure-corpus bookkeeping failed: {exc}")
         return None
@@ -269,7 +304,7 @@ def record_flag(input_path: str | Path, result: dict | None,
 
 def _record(src: Path, result: dict | None, dest: Path, log,
             category: str | None = "auto", outcome: str = "fail",
-            summary: str | None = None) -> dict | None:
+            summary: str | None = None, extra: dict | None = None) -> dict | None:
     if not src.is_file():
         return None
     if category == "auto":
@@ -296,10 +331,16 @@ def _record(src: Path, result: dict | None, dest: Path, log,
     # tooling can compare a later pass's score without parsing the summary text.
     quality_stats = _quality_stats(result)
     fail_event = {**stamp, "outcome": outcome, "category": category, "error": summary,
-                  **quality_stats}
+                  **quality_stats, **(extra or {})}
+    # A user note also goes on the entry's own ``notes`` list, so a reviewer
+    # reads every note for a file in one place without walking the history.
+    note_rec = ({"date": stamp["date"], **(extra or {})}
+                if (extra or {}).get("note") else None)
 
     if entry is not None:
         entry.setdefault("history", []).append(fail_event)
+        if note_rec:
+            entry.setdefault("notes", []).append(note_rec)
         _save_manifest(dest, manifest)
         log(f"Failure corpus: {src.name} already saved ({entry['file']}) — "
             f"recorded repeat {category}.")
@@ -327,6 +368,7 @@ def _record(src: Path, result: dict | None, dest: Path, log,
         "version": stamp["version"],
         **quality_stats,
         "history": [fail_event],
+        **({"notes": [note_rec]} if note_rec else {}),
     }
     _save_manifest(dest, manifest)
     return {"action": "saved", "sha256": sha, "file": rel, "category": category}

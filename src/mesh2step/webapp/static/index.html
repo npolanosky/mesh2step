@@ -90,6 +90,16 @@
               <button id="flag-btn" class="btn-secondary" title="Flag this watertight result for a future reconstruction pass">Flag for improvement</button>
               <span id="flag-status" class="flag-status"></span>
             </div>
+            <div class="flag-notes" id="flag-notes" hidden>
+              <label for="flag-note">Notes for the review <span class="muted">(optional — what looks wrong, where, what it should be)</span></label>
+              <textarea id="flag-note" rows="2" maxlength="2000"
+                placeholder="e.g. hex caps came out round; side wall near the clip is wavy; holes should be 5 mm"></textarea>
+              <div class="flag-notes-row">
+                <button id="note-btn" class="btn-mini" hidden>Add note</button>
+                <span id="note-status" class="flag-status"></span>
+              </div>
+              <ul id="note-list" class="note-list"></ul>
+            </div>
           </div>
 
           <details class="card log-card">

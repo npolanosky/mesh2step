@@ -594,6 +594,50 @@
     const st = $("flag-status");
     st.textContent = "";
     st.className = "flag-status";
+    $("flag-notes").hidden = true;
+    $("flag-note").value = "";
+    $("note-btn").hidden = true;
+    $("note-btn").onclick = null;
+    $("note-status").textContent = "";
+    $("note-list").textContent = "";
+  }
+
+  function renderNotes(notes) {
+    const ul = $("note-list");
+    ul.textContent = "";
+    (notes || []).forEach((n) => {
+      const li = document.createElement("li");
+      li.textContent = n;
+      ul.appendChild(li);
+    });
+  }
+
+  // After flagging, the same box adds further notes to the corpus entry.
+  function enableAddNote(job) {
+    const btn = $("note-btn");
+    const st = $("note-status");
+    const box = $("flag-note");
+    btn.hidden = false;
+    box.placeholder = "Add another note (saved to the corpus entry)";
+    btn.onclick = () => {
+      const note = box.value.trim();
+      if (!note) { st.textContent = "Type a note first."; st.className = "flag-status flag-err"; return; }
+      btn.disabled = true;
+      st.textContent = "Saving…"; st.className = "flag-status";
+      api("/api/jobs/" + job.id + "/note", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ note }),
+      })
+        .then((r) => r.json())
+        .then((r) => {
+          job.corpus_action = r.action;
+          renderNotes(r.action && r.action.notes);
+          box.value = "";
+          st.textContent = "✓ Note saved";
+        })
+        .catch((e) => { st.textContent = "✖ " + e.message; st.className = "flag-status flag-err"; })
+        .finally(() => { btn.disabled = false; });
+    };
   }
 
   function setFlagState(job) {
@@ -607,20 +651,33 @@
       btn.textContent = "✓ Flagged — saved to corpus";
       btn.classList.add("btn-flagged");
       btn.disabled = true;
+      $("flag-notes").hidden = false;
+      renderNotes(job.corpus_action.notes);
+      enableAddNote(job);
       return;
     }
     btn.disabled = !s.is_solid;
+    $("flag-notes").hidden = !s.is_solid;
     btn.onclick = () => {
       btn.disabled = true;
       btn.textContent = "Flagging…";
       st.textContent = "";
       st.className = "flag-status";
-      api("/api/jobs/" + job.id + "/flag", { method: "POST" })
+      const note = $("flag-note").value.trim();
+      api("/api/jobs/" + job.id + "/flag", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ note }),
+      })
         .then((r) => r.json())
-        .then(() => {
+        .then((r) => {
           btn.textContent = "✓ Flagged — saved to corpus";
           btn.classList.add("btn-flagged");
-          appendLog("Flagged for improvement (faceted_improvable).", "l-ok");
+          appendLog("Flagged for improvement (faceted_improvable)" +
+                    (note ? " with note." : "."), "l-ok");
+          job.corpus_action = r.action;
+          $("flag-note").value = "";
+          renderNotes(r.action && r.action.notes);
+          enableAddNote(job);
         })
         .catch((e) => {
           btn.disabled = false;

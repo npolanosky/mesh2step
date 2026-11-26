@@ -31,10 +31,22 @@ python3 scripts/harbor/harbor.py status        # live image, corpus mount path, 
 python3 scripts/harbor/harbor.py pull-corpus   # rsync to tests/data/corpus, lists NEW entries
 ```
 The corpus mount path is read from the live container (it moves when the repo moves).
-Also check recent web jobs the user mentions: `/opt/mesh2step/data/web/jobs/<id>/` on Harbor
-holds `job.json` (options + full progress log) and the outputs — copy them, don't edit.
 
-Ask the user what artifact they saw if it is not obvious; it focuses the diagnosis.
+**User notes are the starting point.** When flagging in the web app the user can describe
+what is wrong ("hex caps came out round", "side wall wavy near the clip"). They are stored on
+the manifest entry as `notes: [{date, note, job_id}]` (also on the flag's history event).
+`pull-corpus` prints notes for new entries and new notes on existing entries;
+`harbor.py notes` lists every entry with notes. Treat each note as an acceptance criterion:
+the diagnosis must locate that feature, and the fix is not done until the measurements show
+that feature correct. A file whose only change is a new note still needs review.
+
+Each note carries the `job_id`: `/opt/mesh2step/data/web/jobs/<job_id>/` on Harbor holds
+`job.json` (options + full progress log of the conversion the user looked at) and its
+outputs — copy them, never edit. Use the job's options for the eval (`--options`) when they
+differ from the defaults.
+
+Only ask the user what they saw if there is no note and the artifact is not obvious from
+the metrics.
 
 ### 2. Baseline metrics
 ```bash
@@ -48,8 +60,9 @@ bbox diff, two-sided deviation (mean/p99/p99.9/max) and **clusters** of points d
 Results land in `tests/data/corpus/.eval/<name>/`.
 
 ### 3. Diagnose (delegate per file)
-For each new failure, spawn a subagent (general-purpose) with: the file path, its
-`result.json` + progress log, the job log if any, the relevant source files, and these
+For each new failure, spawn a subagent (general-purpose) with: the file path, **the user's
+notes verbatim**, its `result.json` + progress log, the job log if any, the relevant source
+files, and these
 constraints: diagnosis only, no edits under `src/`/`tests/`, scratch work in the session
 scratchpad, may run throwaway containers on Harbor, must not touch the live container,
 `/opt/mesh2step/data`, Portainer, or sudo. Ask for: artifact locations by feature type,
@@ -79,8 +92,8 @@ python3 scripts/harbor/harbor.py compare base dev
 ```
 - Tests: no new failures vs `base`. Known image-environment failures (FreeCAD 0.20.2 in the
   image): `test_shell_from_faces_flattens_a_compound`,
-  `test_freeform_reconstruction_plants_bspline_and_drops_rtaf`; `test_webapp.py` needs
-  `httpx2` and is ignored by default.
+  `test_freeform_reconstruction_plants_bspline_and_drops_rtaf`. (`harbor.py test` installs
+  `httpx2` so `test_webapp.py` runs too.)
 - `compare`: the target files improve, and **no file is flagged** (WORSE-DEV / WORSE-VOL /
   WORSE-BBOX / LOST-SOLID / SLOWER / DEV error). Investigate every flag; a fix that helps one
   file and hurts another is not done.
@@ -109,6 +122,7 @@ Local builds are tagged `mesh2step-web:<sha>`, not the GHCR tag: if someone rede
 stack from Portainer with "pull latest", it will revert to the old GHCR image until CI runs.
 
 ### 8. Report
-Tell the user: what each new corpus file's problem was, the root causes, the fixes, the
+Tell the user: what each new corpus file's problem was (and, for each user note, whether
+that feature is now right, with the measurement), the root causes, the fixes, the
 before → after table for the target files, the corpus-wide regression result, test results
 (with any environment-caused failures named), the commit hash, and the deployed image.
