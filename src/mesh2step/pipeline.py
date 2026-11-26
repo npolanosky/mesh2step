@@ -386,6 +386,8 @@ def convert(
 
             bcfg = dataclasses.replace(config, boolean_max_base_faces=ceiling)
             bshape, built2 = None, None
+            from .meshprep_runner import open_edges
+            base_open = None
             for i, tgt in enumerate(rungs):
                 if tgt is not None:
                     progress(f"Decimating boolean base {len(bfaces):,} -> ~{tgt:,} faces")
@@ -400,6 +402,19 @@ def convert(
                     dv, df = bverts, bfaces
                     if i > 0:
                         progress(f"Using undecimated base ({len(df):,} faces)")
+                # Fail fast: a decimated rung that came out OPEN from a closed
+                # input can never make a watertight base — skip its faceted
+                # builds, manifold resolve and OCC healing (minutes on a big
+                # mesh) and back off straight away. Numpy edge count: ms.
+                if tgt is not None and i < len(rungs) - 1:
+                    if base_open is None:
+                        base_open = open_edges(bfaces)
+                    rung_open = open_edges(df)
+                    if sum(base_open) == 0 and sum(rung_open) > 0:
+                        progress(f"  decimated base at ~{tgt:,} faces is open "
+                                 f"({rung_open[0]} boundary / {rung_open[1]} non-manifold "
+                                 f"edges); backing off decimation")
+                        continue
                 if ceiling is not None and len(df) > ceiling:
                     progress(f"  base {len(df):,} faces exceeds boolean cost ceiling "
                              f"({ceiling:,}); skipping boolean clean-up "
@@ -558,14 +573,37 @@ def convert(
     if (config.full_closed and not _is_solid(shape)
             and (stats.get("faces_out", 0) == 0 or "boolean_ceiling_hit" in stats)):
         progress("Fully-closed: building watertight faceted solid (last resort)")
-        fverts, ffaces = load_stl(input_path, weld_tol=config.weld_tol)
-        if scale != 1.0:
-            fverts = fverts * scale
-        fshape = builder.build_faceted_solid(fverts, ffaces)
-        if _is_solid(fshape):
+        # Prefer the boolean tier's cleaned base (manifold-unioned) over a fresh
+        # reload of the raw STL, which still carries the defects that union fixed.
+        fb = locals().get("bverts"), locals().get("bfaces")
+        if fb[0] is not None and fb[1] is not None:
+            fverts, ffaces = fb
+        else:
+            fverts, ffaces = load_stl(input_path, weld_tol=config.weld_tol)
+            if scale != 1.0:
+                fverts = fverts * scale
+        # The faceted build is ~O(n^2) (makeShapeFromMesh + removeSplitter): 40k
+        # faces ~2 min, 339k faces several HOURS. Bound it: decimate first, and
+        # never start a build above the cap.
+        cap = int(getattr(config, "faceted_fallback_max_faces", 60000) or 0)
+        if cap and len(ffaces) > cap:
+            from . import meshprep
+            tgt = min(cap, 24000)
+            progress(f"  last resort: decimating {len(ffaces):,} -> ~{tgt:,} faces first")
+            fverts, ffaces, _ = meshprep.decimate_planar(fverts, ffaces, tgt)
+        if cap and len(ffaces) > cap:
+            progress(f"  last resort skipped: {len(ffaces):,} faces exceeds the faceted "
+                     f"build cap ({cap:,})")
+            stats.setdefault("warnings_extra", []).append(
+                f"Fully-closed fallback skipped: the mesh is too large for a faceted "
+                f"watertight rebuild ({len(ffaces):,} faces > {cap:,}).")
+            fshape = None
+        else:
+            fshape = builder.build_faceted_solid(fverts, ffaces)
+        if fshape is not None and _is_solid(fshape):
             shape, method = fshape, "faceted-closed"
             stats["closed_fallback"] = True
-        else:
+        elif fshape is not None:
             stats.setdefault("warnings_extra", []).append(
                 "Fully-closed fallback could not produce a watertight solid.")
 

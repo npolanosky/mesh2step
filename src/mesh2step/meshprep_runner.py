@@ -53,8 +53,21 @@ def decimate(
     max_dev = float(params.get("max_deviation") or max(0.3, 0.002 * diag))
     target = target_faces
     attempts = []
+    open_in = open_edges(f_in)
+    stats["open_edges_in"] = list(open_in)
+    preclean = True
     while True:
-        ms = _decimate_once(ml, v_in, f_in, target, params)
+        ms = _decimate_once(ml, v_in, f_in, target, params, preclean=preclean)
+        out_f = np.asarray(ms.current_mesh().face_matrix())
+        open_out = open_edges(out_f)
+        if preclean and sum(open_out) > sum(open_in):
+            # The pre-clean opened the mesh: redo this budget without it.
+            ms2 = _decimate_once(ml, v_in, f_in, target, params, preclean=False)
+            open2 = open_edges(np.asarray(ms2.current_mesh().face_matrix()))
+            if sum(open2) < sum(open_out):
+                ms, open_out, preclean = ms2, open2, False
+                stats["preclean"] = "skipped (it opened the mesh)"
+        stats["open_edges_out"] = list(open_out)
         dev = _hausdorff(ms)
         attempts.append({"target": int(target), "max_dev": dev})
         # At most ONE retry at twice the budget: the downstream booleans scale
@@ -79,20 +92,35 @@ def decimate(
     return out_v, out_f, stats
 
 
-def _decimate_once(ml, v_in, f_in, target_faces, params):
+def open_edges(faces) -> tuple[int, int]:
+    """(boundary, non-manifold) edge counts of a triangle mesh (numpy only)."""
+    f = np.asarray(faces, dtype=np.int64)
+    if f.size == 0:
+        return 0, 0
+    e = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+    _, counts = np.unique(e, axis=0, return_counts=True)
+    return int(np.sum(counts == 1)), int(np.sum(counts > 2))
+
+
+def _decimate_once(ml, v_in, f_in, target_faces, params, preclean: bool = True):
     """One cleanup + planar-quadric collapse pass. Returns a MeshSet whose mesh 0
-    is the original and whose current mesh (1) is the decimated copy."""
+    is the original and whose current mesh (1) is the decimated copy.
+
+    ``preclean=False`` skips the two cleanup filters that can OPEN a closed mesh:
+    removing zero-area faces leaves holes where they bridged a T-junction, and
+    merging duplicate vertices re-joins sheets manifold3d deliberately kept
+    apart (non-manifold edges the post-repair then deletes) — XBOX Skadis mount:
+    every decimated rung came out with 78 boundary edges."""
     ms = ml.MeshSet()
     ms.add_mesh(ml.Mesh(vertex_matrix=v_in, face_matrix=f_in))
     # Cleanup that pymeshlab's file loader would do implicitly but add_mesh
     # skips — without it the decimated mesh can be left non-watertight, which
     # breaks the boolean base solid.
-    for filt in (
-        "meshing_remove_duplicate_vertices",
-        "meshing_remove_duplicate_faces",
-        "meshing_remove_unreferenced_vertices",
-        "meshing_remove_null_faces",
-    ):
+    filters = ("meshing_remove_duplicate_vertices", "meshing_remove_duplicate_faces",
+               "meshing_remove_unreferenced_vertices", "meshing_remove_null_faces")
+    if not preclean:
+        filters = ("meshing_remove_duplicate_faces", "meshing_remove_unreferenced_vertices")
+    for filt in filters:
         try:
             ms.apply_filter(filt)
         except Exception:  # noqa: BLE001 - filter names vary by version

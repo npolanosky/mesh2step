@@ -177,6 +177,11 @@ class ConversionConfig:
     # bases. None disables the ceiling (unbounded — the old behaviour).
     fully_closed_boolean_ceiling_faces: int | None = 130000
 
+    # Last-resort watertight FACETED rebuild cost is ~O(n^2) in faces (40k: ~2 min,
+    # 339k: hours). Above this the mesh is decimated first, and the build is never
+    # started past it (0/None disables the cap).
+    faceted_fallback_max_faces: int | None = 60000
+
     # Bounding-box growth guard for boolean cut/fuse-back ops. A legitimate hole
     # cut removes material and a boss/fillet fuse-back trues up a wall over its
     # own extent — neither should enlarge the part's overall silhouette. A
