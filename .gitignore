@@ -46,3 +46,6 @@ tests/data/real/*
 
 #LLM stuff
 ./claude
+
+# Corpus evaluation results (scripts/harbor/harbor.py eval)
+tests/data/corpus/.eval/
